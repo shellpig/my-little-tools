@@ -301,6 +301,19 @@ class QuotaTool:
         with self._state(write=True) as state:
             state["service_order"] = self._normalize_service_order(service_ids)
 
+    def ui_scale(self):
+        with self._state() as state:
+            value = state.get("ui_scale")
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                return max(0.8, min(1.5, round(float(value), 2)))
+            return 1.1
+
+    def save_ui_scale(self, scale):
+        clamped = max(0.8, min(1.5, round(float(scale), 2)))
+        with self._state(write=True) as state:
+            state["ui_scale"] = clamped
+        return clamped
+
     def set_dreamina_credit_labels(self, account_id, labels):
         account = self._account(account_id)
         if account.service_id != "dreamina":
