@@ -8,7 +8,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from provider_support import Limit, QuotaError, number, reset_timestamp
+from provider_support import AccountLoginRequired, Limit, QuotaError, number, reset_timestamp
 
 
 def _limit(name, bucket):
@@ -130,9 +130,9 @@ def current_usage(directory, expected_identity):
     expected = expected_identity.strip().casefold()
     current = active_identity(directory)
     if current is None:
-        raise QuotaError("Antigravity CLI 尚未登入。請使用「協助登入」。")
+        raise AccountLoginRequired("Antigravity CLI 尚未登入。請使用「切換登入」。")
     if current.casefold() != expected:
-        raise QuotaError("Antigravity 目前登入的帳號與設定不同。")
+        raise AccountLoginRequired("Antigravity 目前登入的帳號與設定不同。請使用「切換登入」。")
     output = _run(directory, "usage", "--json")
     current = active_identity(directory)
     if current is None or current.casefold() != expected:

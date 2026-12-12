@@ -2,8 +2,9 @@ import json
 import os
 import re
 import tempfile
+from collections import Counter
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
@@ -14,8 +15,11 @@ import msvcrt
 import agy_provider
 from codex_client import CodexClient, QuotaError
 from claude_provider import active_identity as claude_active, current_usage as claude_usage
-from media_providers import dreamina_active, dreamina_sign_in, dreamina_usage, higgsfield_active, higgsfield_usage
-from provider_support import Limit, number, reset_timestamp
+from claude_provider import sign_in_current as claude_sign_in
+from media_providers import (
+    dreamina_active, dreamina_sign_in, dreamina_usage, higgsfield_active, higgsfield_sign_in, higgsfield_usage,
+)
+from provider_support import AccountLoginRequired, Limit, number, reset_timestamp
 
 
 @dataclass(frozen=True)
@@ -52,7 +56,6 @@ CLI_IDENTITY_READERS = {
 }
 CLI_USAGE_READERS = {
     "agy": agy_provider.current_usage,
-    "higgsfield": higgsfield_usage,
 }
 
 
@@ -257,6 +260,10 @@ class QuotaTool:
     @staticmethod
     def _forget_snapshot_and_default(state, account_id, service_id):
         state["snapshots"].pop(account_id, None)
+        if service_id == "dreamina":
+            state.get("dreamina_credit_labels", {}).pop(account_id, None)
+        if service_id == "higgsfield":
+            state.get("higgsfield_workspaces", {}).pop(account_id, None)
         if state["defaults"].get(service_id) == account_id:
             state["defaults"].pop(service_id)
 
@@ -294,14 +301,33 @@ class QuotaTool:
         with self._state(write=True) as state:
             state["service_order"] = self._normalize_service_order(service_ids)
 
+    def set_dreamina_credit_labels(self, account_id, labels):
+        account = self._account(account_id)
+        if account.service_id != "dreamina":
+            raise QuotaError("只有 Dreamina 帳號可設定到期點數名稱。")
+        with self._state(write=True) as state:
+            self._check_record(state, account)
+            state.setdefault("dreamina_credit_labels", {})[account_id] = {
+                str(expiry): name for expiry, name in labels.items()
+            }
+
     def get_snapshot(self, account_id):
         with self._state() as state:
             snapshot = state["snapshots"].get(account_id)
+            labels = state.get("dreamina_credit_labels", {}).get(account_id, {})
         if snapshot is None:
             return None
         try:
-            return Snapshot(snapshot["checked_at"], tuple(Limit(**limit) for limit in snapshot["limits"]),
-                            snapshot.get("source", "cli"))
+            limits = tuple(Limit(**limit) for limit in snapshot["limits"])
+            if labels:
+                expiries = Counter(limit.expires_at for limit in limits if limit.credits is not None)
+                limits = tuple(
+                    replace(limit, name=labels[str(limit.expires_at)])
+                    if limit.credits is not None and expiries[limit.expires_at] == 1 and str(limit.expires_at) in labels
+                    else limit
+                    for limit in limits
+                )
+            return Snapshot(snapshot["checked_at"], limits, snapshot.get("source", "cli"))
         except (KeyError, TypeError) as exc:
             raise QuotaError("本機 accounts.json 的額度紀錄有誤。") from exc
 
@@ -341,12 +367,16 @@ class QuotaTool:
             with file_lock(self.directory / "codex.lock", wait=False):
                 identity = self._dreamina_id(account)
                 if identity is None:
-                    raise QuotaError("請先協助登入，讓看板取得 Dreamina 使用者 ID。")
+                    raise AccountLoginRequired("請先協助登入，讓看板取得 Dreamina 使用者 ID。")
                 limits = self._read_dreamina(account, identity)
                 return self._save_snapshot(account, limits)
-        if mode in ("active", "agy"):
+        if mode == "active":
+            with file_lock(self.directory / "codex.lock", wait=False):
+                limits, workspace_id = higgsfield_usage(self.directory, account.identity)
+                return self._save_snapshot(account, limits, workspace_id=workspace_id)
+        if mode == "agy":
             if not account.identity:
-                raise QuotaError("請先在帳號設定填寫 CLI 登入的電子郵件。")
+                raise AccountLoginRequired("請先在帳號設定填寫 CLI 登入的電子郵件。")
             read_usage = CLI_USAGE_READERS.get(account.service_id)
             if read_usage is None:
                 raise QuotaError("找不到這個服務的 CLI 額度查詢。")
@@ -362,35 +392,52 @@ class QuotaTool:
 
     def _read_codex(self, account, profile):
         expected = account.identity.casefold()
+        profile_error = None
         for source in (profile, None):
-            with CodexClient(self.directory, source) as client:
-                current = client.active_email()
-                if not current or current.casefold() != expected:
-                    continue
-                limits = codex_limits(client.request("account/rateLimits/read"))
-                self._confirm_identity(client, account)
-                return limits
-        raise QuotaError("尚未找到符合此帳號的 Codex 登入。請使用「協助登入」。")
+            try:
+                with CodexClient(self.directory, source) as client:
+                    current = client.active_email()
+                    if not current or current.casefold() != expected:
+                        continue
+                    limits = codex_limits(client.request("account/rateLimits/read"))
+                    self._confirm_identity(client, account)
+                    return limits
+            except QuotaError as exc:
+                if source is None:
+                    raise
+                profile_error = exc
+        if profile_error is not None:
+            raise profile_error
+        raise AccountLoginRequired("尚未找到符合此帳號的 Codex 登入。請登入此帳號後重試。")
 
     def _read_dreamina(self, account, identity):
+        profile = self._dreamina_profile(account)
         try:
-            return dreamina_usage(self.directory, identity, self._dreamina_profile(account))
+            return dreamina_usage(self.directory, identity, profile)
         except QuotaError as profile_error:
             try:
                 current = dreamina_active(self.directory)
             except QuotaError:
                 raise profile_error from None
+            if current == identity:
+                return dreamina_usage(self.directory, identity)
+            try:
+                current = dreamina_active(self.directory, profile)
+            except QuotaError:
+                raise profile_error from None
             if current != identity:
-                raise
-            return dreamina_usage(self.directory, identity)
+                raise AccountLoginRequired("尚未找到符合此帳號的 Dreamina 登入。請登入此帳號後重試。") from None
+            raise
 
-    def _save_snapshot(self, account, limits, source="cli"):
+    def _save_snapshot(self, account, limits, source="cli", *, workspace_id=None):
         if not limits:
             raise QuotaError("服務目前未提供額度數值。保留上次更新的資料。")
         snapshot = Snapshot(datetime.now(timezone.utc).isoformat(), tuple(limits), source)
         with self._state(write=True) as state:
             self._check_record(state, account)
             state["snapshots"][account.id] = asdict(snapshot)
+            if workspace_id is not None:
+                state.setdefault("higgsfield_workspaces", {})[account.id] = workspace_id
         return snapshot
 
     def capture_statusline(self, service_id, identity, limits, *, account_id=None):
@@ -431,9 +478,9 @@ class QuotaTool:
             executable = self.directory / "tools" / "higgsfield.exe"
             command = f'& "{executable}" auth login' if executable.is_file() else "higgsfield auth login"
             return (
-                "在 PowerShell 執行下方指令完成一次官方登入，再按更新。"
-                "看板會核對電子郵件，讀取目前登入及選取工作區的點數。"
-                "若登入指令會開啟瀏覽器，請先確認預設瀏覽器為 Chrome 或 Firefox。",
+                "按「切換登入」可從看板開啟授權頁面。看板核對電子郵件後會更新點數，"
+                "並記住這個帳號使用的工作區。若要自行登入，也可在 PowerShell 執行下方指令。"
+                "使用 CLI 登入前請確認預設瀏覽器為 Chrome 或 Firefox。",
                 command,
             )
         launcher = Path(__file__).resolve().with_name("capture-statusline.cmd")
@@ -474,28 +521,46 @@ class QuotaTool:
             )
         return ("開啟服務官網查看額度，再用「記錄額度」保存該帳號的剩餘量。", "")
 
-    def connect_account(self, account_id, *, make_default=False, on_device_code, cancel_event=None):
+    def connect_account(self, account_id, *, make_default=False, switch_current=False,
+                        on_device_code, on_workspace=None, cancel_event=None):
         account = self._account(account_id)
         with file_lock(self.directory / "codex.lock", wait=False):
             with self._state() as state:
                 self._check_record(state, account)
-            if account.service_id == "agy":
+                workspace_id = state.get("higgsfield_workspaces", {}).get(account.id)
+            if account.service_id == "higgsfield":
+                limits, workspace_id = higgsfield_sign_in(
+                    self.directory, account.identity, workspace_id, on_device_code, on_workspace, cancel_event,
+                )
+                self._save_snapshot(account, limits, workspace_id=workspace_id)
+            elif account.service_id == "claude":
+                claude_sign_in(self.directory, account.identity, cancel_event)
+                self._save_snapshot(account, claude_usage(self.directory, account.identity), "oauth")
+            elif account.service_id == "agy":
                 if not account.identity:
                     raise QuotaError("請先在帳號設定填寫 Google 登入的電子郵件。")
                 agy_provider.sign_in_current(self.directory, account.identity, cancel_event)
+                if switch_current:
+                    self._save_snapshot(account, agy_provider.current_usage(self.directory, account.identity))
             elif account.service_id == "dreamina":
                 identity = self._dreamina_id(account)
-                actual = dreamina_sign_in(self.directory, identity, self._dreamina_profile(account),
-                                          on_device_code, cancel_event)
+                profile = None if switch_current else self._dreamina_profile(account)
+                actual = dreamina_sign_in(self.directory, identity, profile, on_device_code, cancel_event)
                 if identity is None:
                     self._bind_dreamina_id(account, actual)
-                if make_default:
+                    account = replace(account, identity=actual)
+                if make_default and not switch_current:
                     dreamina_sign_in(self.directory, actual, None, on_device_code, cancel_event)
+                if switch_current:
+                    self._save_snapshot(account, dreamina_usage(self.directory, actual))
             else:
                 profile = self._codex_profile(account)
-                self._connect(account, profile, on_device_code, cancel_event)
-                if make_default:
+                if not switch_current:
+                    self._connect(account, profile, on_device_code, cancel_event)
+                if make_default or switch_current:
                     self._connect(account, None, on_device_code, cancel_event)
+                if switch_current:
+                    self._save_snapshot(account, self._read_codex(account, profile))
             if make_default:
                 with self._state(write=True) as state:
                     state["defaults"][account.service_id] = account.id
@@ -503,6 +568,12 @@ class QuotaTool:
     @staticmethod
     def _dreamina_profile(account):
         return f"subscription-quota-{account.id}"
+
+    def has_dreamina_login(self, account, normal_identity):
+        identity = self._dreamina_id(account)
+        return identity is not None and (
+            identity == normal_identity or dreamina_active(self.directory, self._dreamina_profile(account)) == identity
+        )
 
     @staticmethod
     def _dreamina_id(account):

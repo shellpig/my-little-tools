@@ -5,10 +5,13 @@ import queue
 import subprocess
 import threading
 import tkinter as tk
-from datetime import datetime, timezone
-from tkinter import messagebox, ttk
+from collections import Counter
+from datetime import datetime
+from tkinter import messagebox, simpledialog, ttk
 
+from media_providers import DREAMINA_CREDIT_DETAIL
 from quota_core import SERVICES, QuotaError, QuotaTool
+from provider_support import AccountLoginRequired
 
 BG = '#111319'
 CARD = '#1b1e28'
@@ -16,6 +19,7 @@ INK = '#f1f2f8'
 MUTED = '#bac2d2'
 LINE = '#33384a'
 GREEN = '#a9bcff'
+ACTIVE = '#75ddba'
 PALE = '#303c5b'
 AMBER = '#f1c778'
 RED = '#ffa99a'
@@ -38,6 +42,7 @@ ACCENTS = {'codex': '#75ddba', 'claude': '#f0aa84', 'agy': '#8eabff',
            'dreamina': '#eda3c7', 'higgsfield': '#f2ce78'}
 CLI_SERVICES = {'codex', 'claude', 'agy', 'dreamina', 'higgsfield'}
 ASSISTED_LOGIN_MODES = {'codex', 'agy', 'dreamina'}
+SHARED_CLI_SERVICES = {'agy', 'claude', 'higgsfield'}
 
 
 class Dashboard:
@@ -47,6 +52,7 @@ class Dashboard:
         self.events = queue.Queue()
         self.busy = False
         self.active = {}
+        self.dreamina_logins = {}
         self.errors = {}
         self.device_window = None
         self.login_cancel = None
@@ -175,7 +181,7 @@ class Dashboard:
         self.root.clipboard_append(value)
         self.status.set('已複製到剪貼簿')
 
-    def open_link(self, url):
+    def open_link(self, url, *, private=False):
         paths = []
         for base in (os.environ.get('PROGRAMFILES'), os.environ.get('PROGRAMFILES(X86)'),
                      os.environ.get('LOCALAPPDATA')):
@@ -185,7 +191,10 @@ class Dashboard:
         for path in paths:
             if os.path.isfile(path):
                 try:
-                    subprocess.Popen([path, url])
+                    args = [path]
+                    if private:
+                        args.append('--incognito' if path.endswith('chrome.exe') else '-private-window')
+                    subprocess.Popen([*args, url])
                     self.status.set('已開啟服務連結')
                     return
                 except OSError:
@@ -317,22 +326,42 @@ class Dashboard:
             self.button(links, 'CLI 說明', lambda a=accounts[0]: self.show_setup(a)).pack(side='left', padx=(2, 0))
         if service.id in CLI_SERVICES:
             current = self.active.get(service.id, '尚未確認')
-            self.label(body, f'目前 CLI 登入  {current or "未登入"}', 8, MUTED).pack(anchor='w')
+            signed_in = bool(current and current not in ('尚未確認', '無法確認'))
+            caption = '目前 CLI 登入'
+            status = current or '未登入'
+            if service.id == 'dreamina' and accounts:
+                caption = '額度查詢登入'
+                states = [self.dreamina_logins.get((account.id, account.identity)) for account in accounts]
+                available = states.count(True)
+                signed_in = available > 0
+                if signed_in:
+                    status = '已登入' if len(states) == 1 else f'{available}/{len(states)} 個帳號已登入'
+                else:
+                    status = '尚未確認' if None in states else '未登入'
+            login = tk.Frame(body, bg=CARD)
+            login.pack(anchor='w')
+            self.label(login, caption, 8, MUTED).pack(side='left')
+            self.label(login, status, 8, ACTIVE if signed_in else MUTED,
+                       bold=signed_in).pack(side='left', padx=(7, 0))
         if not accounts:
             empty = tk.Frame(body, bg=CARD)
             empty.pack(fill='x')
             self.label(empty, '尚未加入帳號', 9, MUTED).pack(side='left')
             self.button(empty, '加入帳號', lambda s=service.id: self.manage(s), enabled=not self.busy).pack(side='right')
         for account in accounts:
-            self.account_row(body, service, account, default)
+            self.account_row(body, service, account, default, has_multiple=len(accounts) > 1)
 
-    def account_row(self, parent, service, account, default):
+    def account_row(self, parent, service, account, default, *, has_multiple=False):
         row = tk.Frame(parent, bg='#232735', padx=5, pady=2)
         row.pack(fill='x', pady=(2, 0))
         actions = tk.Frame(row, bg='#232735')
         actions.pack(side='right')
+        if service.supported and (has_multiple or service.id in SHARED_CLI_SERVICES):
+            self.button(actions, '切換登入', lambda a=account: self.connect(a, False, switch_current=True),
+                        enabled=not self.busy).pack(side='left')
         if service.mode in ASSISTED_LOGIN_MODES:
-            self.button(actions, '協助登入', lambda a=account: self.connect(a, False), enabled=not self.busy).pack(side='left')
+            if service.id != 'agy':
+                self.button(actions, '協助登入', lambda a=account: self.connect(a, False), enabled=not self.busy).pack(side='left')
             self.button(actions, '設為預設', lambda a=account: self.connect(a, True), enabled=not self.busy).pack(side='left')
         elif service.mode in ('statusline', 'active'):
             self.button(actions, '連接說明', lambda a=account: self.show_setup(a), enabled=not self.busy).pack(side='left')
@@ -353,7 +382,9 @@ class Dashboard:
                      padx=4, pady=0, highlightthickness=1, highlightbackground=GREEN).pack(side='left', padx=(8, 0))
         current = self.active.get(service.id)
         if current and account.identity and current.casefold() == account.identity.casefold():
-            self.label(heading, '  目前 CLI', 8, GREEN).pack(side='left')
+            self.label(heading, '  目前 CLI', 8, ACTIVE).pack(side='left')
+        elif service.id == 'dreamina' and has_multiple and self.dreamina_logins.get((account.id, account.identity)):
+            self.label(heading, '  已登入', 8, ACTIVE).pack(side='left')
         try:
             snapshot = self.tool.get_snapshot(account.id)
         except (QuotaError, OSError) as exc:
@@ -368,7 +399,8 @@ class Dashboard:
                     metrics.pack(anchor='w', fill='x')
                 metric = tk.Frame(metrics, bg=metrics['bg'])
                 metric.pack(side='left', padx=(0, 12))
-                self.label(metric, limit.name + ' ', 8, MUTED).pack(side='left')
+                if service.mode != 'dreamina' or limit.name != DREAMINA_CREDIT_DETAIL:
+                    self.label(metric, limit.name + ' ', 8, MUTED).pack(side='left')
                 if limit.remaining_percent is not None:
                     percent = max(0, min(100, limit.remaining_percent))
                     color = quota_color(percent)
@@ -379,7 +411,7 @@ class Dashboard:
                         bar.create_rectangle(0, 0, 64 * percent / 100, 6, fill=color, width=0)
                     self.label(metric, f'{percent:.0f}%', 9, color, bold=True).pack(side='left')
                 if limit.credits is not None:
-                    self.label(metric, f' {limit.credits:g} 點', 9, INK).pack(side='left')
+                    self.label(metric, f' {limit.credits:g} 點', 9, AMBER).pack(side='left')
                 if limit.remaining_count is not None:
                     self.label(metric, f' 剩餘數量 {limit.remaining_count:g}', 9, INK).pack(side='left')
                 elif limit.remaining_percent is None and limit.credits is None:
@@ -392,16 +424,11 @@ class Dashboard:
                         pass
                 if limit.expires_at is not None:
                     try:
-                        expires = datetime.fromtimestamp(limit.expires_at).strftime('%m/%d %H:%M')
-                        self.label(metric, f'  {expires} 到期', 8, MUTED).pack(side='left')
+                        expires = datetime.fromtimestamp(limit.expires_at)
+                        date_format = '%Y/%m/%d %H:%M' if expires.year != datetime.now().year else '%m/%d %H:%M'
+                        self.label(metric, f'  {expires:{date_format}} 到期', 8, MUTED).pack(side='left')
                     except (ValueError, OSError, OverflowError):
                         pass
-            checked = self.snapshot_time(snapshot.checked_at)
-            source = getattr(snapshot, 'source', 'cli')
-            if source in ('statusline', 'manual', 'oauth'):
-                checked += '  ·  ' + {'statusline': 'CLI 狀態列', 'manual': '手動記錄',
-                                      'oauth': '用量介面（非官方）'}[source]
-            self.label(info, checked, 8, AMBER if '過期' in checked else MUTED).pack(anchor='w')
         else:
             text = ('尚無額度資料，請記錄額度' if service.mode == 'manual' else
                     '尚無額度資料，請先登入並更新' if service.mode in ASSISTED_LOGIN_MODES else
@@ -474,17 +501,6 @@ class Dashboard:
                 messagebox.showerror('無法記錄額度', str(exc), parent=dialog)
         self.button(dialog, '儲存', save, primary=True).pack(anchor='w')
 
-    def snapshot_time(self, value):
-        try:
-            checked = datetime.fromisoformat(value.replace('Z', '+00:00'))
-            if checked.tzinfo is None:
-                checked = checked.replace(tzinfo=timezone.utc)
-            age = (datetime.now(timezone.utc) - checked.astimezone(timezone.utc)).total_seconds()
-            stale = '  ·  資料可能已過期，請重新整理' if age > 3600 else ''
-            return '上次更新  ' + checked.astimezone().strftime('%Y/%m/%d %H:%M') + stale
-        except ValueError:
-            return '上次更新  ' + value
-
     def set_busy(self, busy, text):
         self.busy = busy
         self.status.set(text)
@@ -512,12 +528,34 @@ class Dashboard:
         for service in SERVICES:
             try:
                 identity, account = self.tool.detect_account(service.id)
-                self.events.put(('active', (service.id, identity)))
                 if account is not None:
                     detected.append((service, account))
             except (QuotaError, OSError):
-                self.events.put(('active', (service.id, '無法確認')))
+                identity = '無法確認'
+            self.report_cli_login(service.id, identity)
         return detected
+
+    def report_cli_login(self, service_id, identity):
+        if service_id != 'dreamina':
+            self.events.put(('active', (service_id, identity)))
+            return
+        logins = {}
+        for account in self.tool.list_accounts():
+            if account.service_id != 'dreamina':
+                continue
+            try:
+                signed_in = self.tool.has_dreamina_login(account, identity)
+                logins[(account.id, account.identity)] = signed_in if signed_in or identity != '無法確認' else None
+            except (QuotaError, OSError):
+                logins[(account.id, account.identity)] = None
+        self.events.put(('dreamina_logins', (identity, logins)))
+
+    def check_cli_login(self, service_id):
+        try:
+            identity = self.tool.check_active(service_id)
+        except (QuotaError, OSError):
+            identity = '無法確認'
+        self.report_cli_login(service_id, identity)
 
     def start_detection(self):
         def work():
@@ -539,23 +577,39 @@ class Dashboard:
                 self.events.put(('account_ok', account.id))
             except Exception as exc:
                 self.events.put(('account_error', (account.id, str(exc))))
+            finally:
+                if account.service_id == 'dreamina':
+                    self.check_cli_login(account.service_id)
         self.run('正在更新額度', work)
 
     def refresh_all(self):
         supported = {service.id for service in SERVICES if service.supported}
         def work():
-            self.detect_cli_accounts()
-            for account in self.tool.list_accounts():
+            detected = self.detect_cli_accounts()
+            current = {service.id: account.id for service, account in detected}
+            accounts = self.tool.list_accounts()
+            counts = Counter(account.service_id for account in accounts)
+            for account in accounts:
                 if account.service_id not in supported:
+                    continue
+                current_id = current.get(account.service_id)
+                if (counts[account.service_id] > 1 and account.service_id in SHARED_CLI_SERVICES
+                        and account.id != current_id):
+                    self.events.put(('account_ok', account.id))
                     continue
                 try:
                     self.tool.refresh_account(account.id)
                     self.events.put(('account_ok', account.id))
+                except AccountLoginRequired as exc:
+                    if counts[account.service_id] > 1:
+                        self.events.put(('account_ok', account.id))
+                    else:
+                        self.events.put(('account_error', (account.id, str(exc))))
                 except Exception as exc:
                     self.events.put(('account_error', (account.id, str(exc))))
         self.run('正在更新所有帳號', work)
 
-    def connect(self, account, make_default):
+    def connect(self, account, make_default, *, switch_current=False):
         if make_default and account.service_id == 'dreamina':
             current = self.active.get(account.service_id)
             if current and current.isdecimal() and current != account.identity and not messagebox.askyesno(
@@ -563,18 +617,30 @@ class Dashboard:
                 return
         self.login_cancel = threading.Event()
         cancel_event = self.login_cancel
+        def authorization(url, code):
+            target = (account.label if account.service_id == 'dreamina' else account.identity) if switch_current else None
+            self.events.put(('device', (url, code, target)))
+        def choose_workspace(workspaces):
+            answer = queue.Queue()
+            self.events.put(('workspace', (workspaces, answer)))
+            while not cancel_event.is_set():
+                try:
+                    return answer.get(timeout=0.25)
+                except queue.Empty:
+                    pass
         def work():
             try:
-                self.tool.connect_account(account.id, make_default=make_default,
-                                          on_device_code=lambda url, code: self.events.put(('device', (url, code))),
+                self.tool.connect_account(account.id, make_default=make_default, switch_current=switch_current,
+                                          on_device_code=authorization,
+                                          on_workspace=choose_workspace,
                                           cancel_event=cancel_event)
+                if switch_current:
+                    self.events.put(('account_ok', account.id))
             finally:
                 self.events.put(('device_close', None))
-                try:
-                    self.events.put(('active', (account.service_id, self.tool.check_active(account.service_id))))
-                except Exception:
-                    self.events.put(('active', (account.service_id, '無法確認')))
-        message = '請在 AGY 終端機完成登入' if account.service_id == 'agy' else '正在等候登入授權'
+                self.check_cli_login(account.service_id)
+        message = {'agy': '請在 AGY 終端機完成登入', 'claude': '請完成 Claude Code 登入'}.get(
+            account.service_id, '正在等候登入授權')
         self.run(message, work)
 
     def _poll(self):
@@ -583,10 +649,21 @@ class Dashboard:
                 kind, value = self.events.get_nowait()
                 if kind == 'device':
                     self.show_device(*value)
+                elif kind == 'workspace':
+                    workspaces, answer = value
+                    self.close_device()
+                    options = '\n'.join(f'{index}. {workspace.get("name") or "個人工作區"}'
+                                        for index, workspace in enumerate(workspaces, 1))
+                    selected = simpledialog.askinteger('選擇 Higgsfield 工作區', '請輸入工作區編號\n\n' + options,
+                                                       minvalue=1, maxvalue=len(workspaces), parent=self.root)
+                    answer.put(workspaces[selected - 1]['id'] if selected is not None else None)
                 elif kind == 'device_close':
                     self.close_device()
                 elif kind == 'active':
                     self.active[value[0]] = value[1]
+                    self.render()
+                elif kind == 'dreamina_logins':
+                    self.active['dreamina'], self.dreamina_logins = value
                     self.render()
                 elif kind == 'account_ok':
                     self.errors.pop(value, None)
@@ -608,7 +685,7 @@ class Dashboard:
             self.device_window.destroy()
             self.device_window = None
 
-    def show_device(self, url, code):
+    def show_device(self, url, code, target=None):
         self.close_device()
         window = self.device_window = tk.Toplevel(self.root)
         window.title('登入授權')
@@ -621,10 +698,18 @@ class Dashboard:
             self.status.set('正在取消登入')
         window.protocol('WM_DELETE_WINDOW', cancel)
         self.label(window, '完成登入授權', 16, bold=True).pack(anchor='w')
-        instruction = '複製網址並在瀏覽器開啟，再輸入下方代碼。' if code else '複製網址並在瀏覽器開啟，完成登入授權。'
-        self.label(window, instruction, 10, MUTED).pack(anchor='w', pady=(7, 16))
-        self.label(window, '授權網址', 9, MUTED).pack(anchor='w')
-        self.label(window, url, 10, GREEN, wraplength=480, justify='left').pack(anchor='w', pady=(3, 5))
+        if target:
+            self.label(window, f'請登入帳號 {target}，並依網頁提示完成授權。', 10, MUTED).pack(anchor='w', pady=(7, 16))
+            self.button(window, '在私密視窗開啟授權', lambda: self.open_link(url, private=True), primary=True).pack(anchor='w')
+        else:
+            instruction = '點擊網址開啟授權頁面，依網頁提示輸入下方代碼。' if code else '點擊網址開啟授權頁面，完成登入。'
+            self.label(window, instruction, 10, MUTED).pack(anchor='w', pady=(7, 16))
+            self.label(window, '授權網址', 9, MUTED).pack(anchor='w')
+            link = self.label(window, url, 10, GREEN, wraplength=480, justify='left', cursor='hand2',
+                              takefocus=True, highlightthickness=1, highlightbackground=CARD, highlightcolor=GREEN)
+            link.pack(anchor='w', pady=(3, 5))
+            for event in ('<Button-1>', '<Return>', '<space>'):
+                link.bind(event, lambda _: self.open_link(url))
         self.button(window, '複製授權網址', lambda: self.copy(url)).pack(anchor='w')
         if code:
             self.label(window, '一次性代碼', 9, MUTED).pack(anchor='w', pady=(15, 2))

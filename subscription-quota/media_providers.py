@@ -5,14 +5,18 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from provider_support import Limit, QuotaError, number, reset_timestamp
+from provider_support import AccountLoginRequired, Limit, QuotaError, number, reset_timestamp, supported_windows_browser
 
 
-def _higgsfield_status(directory):
+DREAMINA_CREDIT_DETAIL = "到期點數明細"
+
+
+def _higgsfield_executable(directory):
     executable = (shutil.which("higgsfield.exe") or shutil.which("higgsfield.cmd")
                   if os.name == "nt" else shutil.which("higgsfield"))
     if not executable:
@@ -21,9 +25,13 @@ def _higgsfield_status(directory):
             executable = str(candidate)
     if not executable:
         raise QuotaError("找不到 Higgsfield CLI。請先依官方指引安裝並登入。")
+    return executable
+
+
+def _higgsfield_run(directory, executable, *args, read_json=True):
     try:
         result = subprocess.run(
-            [executable, "account", "status", "--json", "--no-color"],
+            [executable, *args, "--json", "--no-color"],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             encoding="utf-8", errors="replace", timeout=25, check=False,
             cwd=directory,
@@ -32,11 +40,19 @@ def _higgsfield_status(directory):
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise QuotaError("無法讀取 Higgsfield CLI 狀態。請確認 CLI 已安裝並登入後重試。") from exc
     if result.returncode:
+        if "no workspace selected" in (result.stdout + result.stderr).casefold():
+            raise QuotaError("Higgsfield 尚未選擇計費工作區。請使用「切換登入」。")
         raise QuotaError("Higgsfield 無法取得帳戶狀態。請確認登入及計費工作區後重試。")
+    if not read_json:
+        return
     try:
-        status = json.loads(result.stdout)
+        return json.loads(result.stdout)
     except ValueError as exc:
         raise QuotaError("Higgsfield CLI 回傳的帳戶狀態格式不符。") from exc
+
+
+def _higgsfield_status(directory, executable):
+    status = _higgsfield_run(directory, executable, "account", "status")
     if not isinstance(status, dict):
         raise QuotaError("Higgsfield CLI 回傳的帳戶狀態格式不符。")
     return status
@@ -53,20 +69,105 @@ def higgsfield_active(directory, profile=None):
     """Return the current CLI login; isolated profiles are not documented."""
     if profile is not None:
         raise QuotaError("Higgsfield CLI 尚未提供可確認的獨立登入設定。")
-    return _email(_higgsfield_status(directory))
+    return _email(_higgsfield_status(directory, _higgsfield_executable(directory)))
+
+
+def _higgsfield_workspace(directory, executable):
+    workspace = _higgsfield_run(directory, executable, "workspace", "status")
+    if (not isinstance(workspace, dict) or not workspace.get("id")
+            or not isinstance(workspace["id"], str)):
+        raise QuotaError("Higgsfield 尚未選擇可辨識的計費工作區。請使用「切換登入」。")
+    return workspace
 
 
 def higgsfield_usage(directory, expected_identity):
     """Read the current login's selected billing workspace, checking its email."""
-    status = _higgsfield_status(directory)
+    if not isinstance(expected_identity, str) or not expected_identity.strip():
+        raise AccountLoginRequired("請先在帳號設定填寫 Higgsfield 登入的電子郵件。")
+    executable = _higgsfield_executable(directory)
+    workspace = _higgsfield_workspace(directory, executable)
+    status = _higgsfield_status(directory, executable)
     email = _email(status)
-    if (not isinstance(expected_identity, str) or not expected_identity.strip()
-            or email.casefold() != expected_identity.strip().casefold()):
-        raise QuotaError("Higgsfield 目前登入帳號與此列設定的電子郵件不同。")
+    if email.casefold() != expected_identity.strip().casefold():
+        raise AccountLoginRequired("Higgsfield 目前登入帳號與此列的電子郵件不同。請使用「切換登入」。")
     credits = number(status.get("credits"))
     if credits is None or credits < 0:
         raise QuotaError("Higgsfield 未提供可用的點數餘額。")
-    return (Limit(name="目前計費工作區點數", credits=credits),)
+    if _higgsfield_workspace(directory, executable)["id"] != workspace["id"]:
+        raise QuotaError("讀取期間 Higgsfield 計費工作區已變更。請重新更新。")
+    name = workspace.get("name")
+    label = f"{name.strip()} 工作區點數" if isinstance(name, str) and name.strip() else "個人工作區點數"
+    return (Limit(name=label, credits=credits),), workspace["id"]
+
+
+def higgsfield_sign_in(directory, expected_identity, workspace_id, on_device_code, on_workspace, cancel_event=None):
+    if not expected_identity.strip():
+        raise QuotaError("請先在帳號設定填寫 Higgsfield 登入的電子郵件。")
+    if cancel_event is not None and cancel_event.is_set():
+        raise QuotaError("已取消登入。")
+    if not supported_windows_browser(html=True):
+        raise QuotaError("請先將 Windows 的預設瀏覽器及 HTML 檔案預設開啟程式設為 Chrome 或 Firefox。")
+    executable = _higgsfield_executable(directory)
+    with tempfile.TemporaryDirectory(prefix="higgsfield-login-", dir=directory) as temp:
+        # Let the Go CLI write its documented local sign-in page. The lookup for its
+        # browser launcher has an empty PATH so the dashboard can open the page privately.
+        env = {**os.environ, "TEMP": temp, "TMP": temp}
+        if Path(executable).suffix.casefold() == ".exe":
+            env.update(PATH="", NoDefaultCurrentDirectoryInExePath="1")
+        try:
+            process = subprocess.Popen(
+                [executable, "auth", "login"], cwd=directory, env=env,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except OSError as exc:
+            raise QuotaError("無法啟動 Higgsfield CLI 登入。") from exc
+        deadline = time.monotonic() + 5 * 60
+        presented = False
+        try:
+            while process.poll() is None:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise QuotaError("已取消登入。")
+                if time.monotonic() >= deadline:
+                    raise QuotaError("等待 Higgsfield 登入授權逾時。")
+                if not presented:
+                    page = next(Path(temp).glob("higgsfield-auth-*/sign-in.html"), None)
+                    if page is not None:
+                        on_device_code(page.as_uri(), "")
+                        presented = True
+                time.sleep(0.2)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+        if process.returncode:
+            raise QuotaError("Higgsfield 登入未完成。請重新開啟授權頁面。")
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise QuotaError("已取消登入。")
+    workspaces = _higgsfield_run(directory, executable, "workspace", "list")
+    if not isinstance(workspaces, list) or not workspaces:
+        raise QuotaError("Higgsfield 沒有提供可選的計費工作區。")
+    if not all(isinstance(workspace, dict) and isinstance(workspace.get("id"), str)
+               and re.fullmatch(r"[A-Za-z0-9_-]+", workspace["id"])
+               for workspace in workspaces):
+        raise QuotaError("Higgsfield 回傳的工作區清單格式不符。")
+    ids = {workspace["id"] for workspace in workspaces}
+    current = next((workspace["id"] for workspace in workspaces if workspace.get("is_selected") is True), None)
+    selected = workspace_id if workspace_id in ids else current
+    if selected is None:
+        if len(workspaces) == 1:
+            selected = workspaces[0]["id"]
+        elif on_workspace is not None:
+            selected = on_workspace(workspaces)
+    if selected not in ids or (cancel_event is not None and cancel_event.is_set()):
+        raise QuotaError("已取消選擇 Higgsfield 工作區。")
+    if selected != current:
+        _higgsfield_run(directory, executable, "workspace", "set", selected, read_json=False)
+    limits, verified_workspace = higgsfield_usage(directory, expected_identity)
+    if verified_workspace != selected:
+        raise QuotaError("Higgsfield 的工作區與選擇不符。請重新切換登入。")
+    return limits, verified_workspace
 
 
 def _dreamina_run(directory, executable, args):
@@ -152,7 +253,7 @@ def dreamina_usage(directory, expected_identity, profile=None):
             amount = number(detail.get("available"))
             expiry = reset_timestamp(detail.get("expiresAt"))
             if amount is not None and amount >= 0 and expiry is not None:
-                limits.append(Limit(name="到期點數明細", credits=amount, expires_at=expiry))
+                limits.append(Limit(name=DREAMINA_CREDIT_DETAIL, credits=amount, expires_at=expiry))
     return tuple(limits)
 
 

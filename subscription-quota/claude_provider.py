@@ -8,7 +8,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from provider_support import Limit, QuotaError, number, reset_timestamp
+from provider_support import AccountLoginRequired, Limit, QuotaError, number, reset_timestamp, supported_windows_browser
 
 
 def active_identity(directory: Path, profile: Path | None = None) -> str | None:
@@ -44,6 +44,40 @@ def active_identity(directory: Path, profile: Path | None = None) -> str | None:
         return None
     email = status.get('email')
     return email.strip() if isinstance(email, str) and email.strip() else None
+
+
+def sign_in_current(directory: Path, expected_identity: str, cancel_event=None):
+    if not expected_identity.strip():
+        raise AccountLoginRequired('請先在帳號設定填寫 Claude 登入的電子郵件。')
+    if cancel_event is not None and cancel_event.is_set():
+        raise QuotaError('已取消登入。')
+    current = active_identity(directory)
+    if current and current.casefold() == expected_identity.casefold():
+        return
+    if not supported_windows_browser():
+        raise QuotaError('請先將 Windows 的預設瀏覽器設為 Chrome 或 Firefox。')
+    executable = shutil.which('claude.exe' if os.name == 'nt' else 'claude')
+    try:
+        process = subprocess.Popen(
+            [executable, 'auth', 'login', '--claudeai', '--email', expected_identity], cwd=directory,
+            creationflags=getattr(subprocess, 'CREATE_NEW_CONSOLE', 0),
+        )
+    except OSError as exc:
+        raise QuotaError('無法啟動 Claude Code 登入。') from exc
+    deadline = time.monotonic() + 5 * 60
+    try:
+        while process.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise QuotaError('已取消登入。')
+            if time.monotonic() >= deadline:
+                raise QuotaError('等待 Claude Code 登入授權逾時。')
+            time.sleep(0.2)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+    if process.returncode:
+        raise QuotaError('Claude Code 登入未完成。')
 
 
 def parse_statusline(payload: dict) -> tuple[Limit, ...]:
@@ -157,13 +191,13 @@ def current_usage(directory: Path, expected_identity: str) -> tuple[Limit, ...]:
     module never writes the credentials file.
     """
     if not isinstance(expected_identity, str) or not expected_identity.strip():
-        raise QuotaError('請先在帳號設定填寫 Claude 登入的電子郵件。')
+        raise AccountLoginRequired('請先在帳號設定填寫 Claude 登入的電子郵件。')
     expected = expected_identity.strip().casefold()
     current = active_identity(directory)
     if current is None:
-        raise QuotaError('Claude Code 尚未以 claude.ai 帳號登入。請執行 claude auth login。')
+        raise AccountLoginRequired('Claude Code 尚未以 claude.ai 帳號登入。請使用「切換登入」。')
     if current.casefold() != expected:
-        raise QuotaError('Claude Code 目前登入的帳號與設定不同。')
+        raise AccountLoginRequired('Claude Code 目前登入的帳號與設定不同。請使用「切換登入」。')
     token, expires = _access_token()
     payload = None
     if expires is None or expires > (time.time() + 60) * 1000:
