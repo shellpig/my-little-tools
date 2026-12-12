@@ -1,0 +1,13 @@
+{
+  "accounts": [
+    {
+      "id": "00000000000000000000000000000001",
+      "service_id": "codex",
+      "label": "示範帳號",
+      "identity": "example@example.com"
+    }
+  ],
+  "defaults": {},
+  "service_order": ["codex", "claude", "agy", "dreamina", "higgsfield"],
+  "snapshots": {}
+}
