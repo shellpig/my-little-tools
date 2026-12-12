@@ -5,6 +5,7 @@ import os
 import queue
 import subprocess
 import threading
+import time
 import tkinter as tk
 from collections import Counter
 from datetime import datetime
@@ -75,6 +76,7 @@ DEFAULT_THEME = {
 }
 
 DEFAULT_UI_SCALE = 1.1
+BODY_BOTTOM_PADDING = 12
 
 FONT = 'Microsoft JhengHei UI'
 NUM_FONT = 'Segoe UI'
@@ -268,6 +270,14 @@ class Dashboard:
         self.active = {}
         self.dreamina_logins = {}
         self.errors = {}
+        self.skipped_accounts = set()
+        self.refresh_accounts = set()
+        self.completed_accounts = set()
+        self.loading_text = tk.StringVar(root, value='抓取資料中...')
+        self.status_is_error = False
+        self.run_ok_count = 0
+        self.run_error_count = 0
+        self.run_had_error = False
         self.device_window = None
         self.login_cancel = None
 
@@ -280,6 +290,7 @@ class Dashboard:
         self.card_frames = {}
         self.card_order = []
         self.account_widgets = {}
+        self.account_services = {}
         self.handles = {}
 
         self.dpi_scale = self.root.winfo_fpixels('1i') / 96.0
@@ -288,17 +299,25 @@ class Dashboard:
         except (QuotaError, OSError):
             self.ui_scale = DEFAULT_UI_SCALE
 
+        self.root.withdraw()
         self.root.title('訂閱額度總覽')
-        self._initial_geometry()
-        self.root.minsize(720, 480)
+        icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'app.ico')
+        if os.path.isfile(icon_path):
+            try:
+                self.root.iconbitmap(default=icon_path)
+            except tk.TclError:
+                pass
         self.root.configure(bg=COLORS['bg'])
         self.root.protocol('WM_DELETE_WINDOW', self.close)
         self._style()
         self._build()
         self._bind_zoom_shortcuts()
+        # Measure the full rows while the window is still hidden.
         self.render()
+        self.startup_fit_size = self._fit_window()
+        self.refresh_all()
+        self.root.deiconify()
         self.root.after(100, self._poll)
-        self.start_detection()
 
     def sc(self, px):
         return max(1, round(px * self.dpi_scale * self.ui_scale))
@@ -308,8 +327,7 @@ class Dashboard:
         family = NUM_FONT if numeric else FONT
         return (family, scaled, 'bold' if bold else 'normal')
 
-    def _initial_geometry(self):
-        scale = self.dpi_scale
+    def _work_area(self):
         left = top = 0
         right, bottom = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
         if os.name == 'nt':
@@ -317,12 +335,27 @@ class Dashboard:
             rect = wintypes.RECT()
             if ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(rect), 0):
                 left, top, right, bottom = rect.left, rect.top, rect.right, rect.bottom
-        # Generous single-screen width and height tailored for 110% default zoom (no scrollbar)
-        width = min(round(1320 * scale), max(1, right - left - 24))
-        height = min(round(780 * scale), max(1, bottom - top - 48))
+        return left, top, right, bottom
+
+    def _fit_window(self):
+        left, top, right, bottom = self._work_area()
+        title_space = round(40 * self.dpi_scale)
+        max_width = max(1, right - left - round(16 * self.dpi_scale))
+        max_height = max(1, bottom - top - title_space)
+        self.root.minsize(min(720, max_width), min(480, max_height))
+        while True:
+            self.root.update_idletasks()
+            toolbar_width = self.top_bar.winfo_reqwidth()
+            content_height = self.top_bar.winfo_reqheight() + self.content.winfo_reqheight() + BODY_BOTTOM_PADDING
+            if (toolbar_width <= max_width and content_height <= max_height) or self.ui_scale <= 0.8:
+                break
+            self._apply_zoom(max(0.8, round(self.ui_scale - 0.05, 2)))
+        width = min(max_width, max(720, round(1320 * self.dpi_scale), toolbar_width))
+        height = min(max_height, max(480, content_height))
         x = left + max(0, (right - left - width) // 2)
-        y = top + max(0, (bottom - top - height - 24) // 2)
+        y = top + max(0, (bottom - top - height - title_space) // 2)
         self.root.geometry(f'{width}x{height}+{x}+{y}')
+        return width, height
 
     def close(self):
         if self.login_cancel is not None:
@@ -366,10 +399,9 @@ class Dashboard:
             highlightbackground=border, disabledforeground=COLORS['muted'],
             takefocus=True,
         )
-        if enabled:
-            btn.bind('<Enter>', lambda _e, b=btn, h=hover: b.configure(bg=h) if str(b['state']) != 'disabled' else None)
-            btn.bind('<Leave>', lambda _e, b=btn, o=bg: b.configure(bg=o) if str(b['state']) != 'disabled' else None)
-        else:
+        btn.bind('<Enter>', lambda _e, b=btn, h=hover: b.configure(bg=h) if str(b['state']) != 'disabled' else None)
+        btn.bind('<Leave>', lambda _e, b=btn, o=bg: b.configure(bg=o) if str(b['state']) != 'disabled' else None)
+        if not enabled:
             btn.configure(state='disabled', cursor='arrow')
         return btn
 
@@ -388,7 +420,7 @@ class Dashboard:
         self._build_top_bar()
 
         area = tk.Frame(self.root, bg=COLORS['bg'])
-        area.pack(fill='both', expand=True, padx=(16, 12), pady=(0, 12))
+        area.pack(fill='both', expand=True, padx=(16, 12), pady=(0, BODY_BOTTOM_PADDING))
         self.canvas = tk.Canvas(area, bg=COLORS['bg'], highlightthickness=0, bd=0)
         self.scrollbar = ttk.Scrollbar(area, orient='vertical', command=self.canvas.yview)
         self.canvas.configure(yscrollcommand=self.scrollbar.set)
@@ -421,12 +453,15 @@ class Dashboard:
 
         self.alert_container = tk.Frame(left, bg=COLORS['bg'])
         self.alert_container.pack(side='left', padx=(self.sc(8), 0))
+        self.shown_alerts = None
 
         right = tk.Frame(inner, bg=COLORS['bg'])
         right.pack(side='right')
         if not hasattr(self, 'status'):
             self.status = tk.StringVar(value='準備就緒')
-        self.label(right, '', 8.5, COLORS['muted'], textvariable=self.status).pack(side='left', padx=(0, self.sc(10)))
+        status_fg = COLORS['danger_ink'] if self.status_is_error else COLORS['muted']
+        self.status_label = self.label(right, '', 8.5, status_fg, textvariable=self.status)
+        self.status_label.pack(side='left', padx=(0, self.sc(10)))
 
         # Built-in UI Zoom Pill: [ − | 110% | ＋ ]
         zoom_pill = tk.Frame(right, bg='#14161D', highlightthickness=1, highlightbackground='#252936')
@@ -468,15 +503,19 @@ class Dashboard:
         clamped = max(0.8, min(1.5, round(new_scale, 2)))
         if clamped == self.ui_scale:
             return
-        self.ui_scale = clamped
+        self.startup_fit_size = None
         try:
             self.tool.save_ui_scale(clamped)
         except (QuotaError, OSError):
             pass
+        self._apply_zoom(clamped)
+        self.status.set(f'介面縮放 {round(clamped * 100)}%')
+
+    def _apply_zoom(self, scale):
+        self.ui_scale = scale
         self._style()
         self._build_top_bar()
         self.render()
-        self.status.set(f'介面縮放 {round(clamped * 100)}%')
 
     def _canvas_resize(self, event):
         self.canvas.itemconfigure(self.canvas_window, width=event.width)
@@ -531,9 +570,13 @@ class Dashboard:
 
     def _update_summary_and_alerts(self, services_count, accounts, low_items):
         self.summary_badge.configure(text=f'{services_count} 服務 · {len(accounts)} 帳號')
+        alerts = low_items[:4]
+        if alerts == self.shown_alerts:
+            return
+        self.shown_alerts = alerts
         for child in self.alert_container.winfo_children():
             child.destroy()
-        if not low_items:
+        if not alerts:
             return
         pill = tk.Frame(self.alert_container, bg=COLORS['danger_bg'],
                         highlightthickness=1, highlightbackground=COLORS['danger_border'],
@@ -541,7 +584,7 @@ class Dashboard:
         pill.pack(side='left')
         tk.Label(pill, text='● 偏低：', font=self.ui_font(8.5, bold=True),
                  fg=COLORS['danger'], bg=COLORS['danger_bg']).pack(side='left')
-        for idx, (account_id, text) in enumerate(low_items[:4]):
+        for idx, (account_id, text) in enumerate(alerts):
             if idx > 0:
                 tk.Label(pill, text=' · ', font=self.ui_font(8.5),
                          fg=COLORS['muted'], bg=COLORS['danger_bg']).pack(side='left')
@@ -559,37 +602,46 @@ class Dashboard:
         frame.configure(highlightthickness=1, highlightbackground=COLORS['danger'])
         self.root.after(900, lambda f=frame: f.configure(highlightthickness=0) if f.winfo_exists() else None)
 
-    def render(self):
-        for child in self.content.winfo_children():
-            child.destroy()
-        self.card_frames = {}
-        self.card_order = []
-        self.account_widgets = {}
-        self.handles = {}
+    def render(self, service_ids=None):
+        if service_ids is None:
+            for child in self.content.winfo_children():
+                child.destroy()
+            self.card_frames = {}
+            self.card_order = []
+            self.card_alerts = {}
+            self.account_widgets = {}
+            self.handles = {}
+        services = {service.id: service for service in SERVICES}
+        selected = services if service_ids is None else service_ids
 
         try:
             accounts = self.tool.list_accounts()
-            defaults = {service.id: self.tool.get_default(service.id) for service in SERVICES}
+            defaults = {service_id: self.tool.get_default(service_id) for service_id in selected}
         except (QuotaError, OSError) as exc:
-            self.label(self.content, '無法讀取帳號設定  ' + str(exc), 11, COLORS['danger']).pack(anchor='w', pady=20)
+            if service_ids is None:
+                self.label(self.content, '無法讀取帳號設定  ' + str(exc), 11, COLORS['danger']).pack(anchor='w', pady=20)
+            else:
+                self.render()
             return
 
-        services = {service.id: service for service in SERVICES}
-        try:
-            order = self.tool.service_order()
-        except (QuotaError, OSError) as exc:
-            self.label(self.content, '無法讀取服務順序  ' + str(exc), 10, COLORS['danger']).pack(anchor='w')
-            order = list(services)
+        self.account_services = {account.id: account.service_id for account in accounts}
+        if service_ids is None:
+            try:
+                order = self.tool.service_order()
+            except (QuotaError, OSError) as exc:
+                self.label(self.content, '無法讀取服務順序  ' + str(exc), 10, COLORS['danger']).pack(anchor='w')
+                order = list(services)
+            self.card_order = [service_id for service_id in order if service_id in services]
 
-        low_items = []
-        for service_id in order:
-            if service_id not in services:
+        for service_id in self.card_order:
+            if service_id not in selected:
                 continue
             service = services[service_id]
             members = [account for account in accounts if account.service_id == service.id]
-            self.card_order.append(service.id)
+            low_items = self.card_alerts[service_id] = []
             self.service_card(self.content, service, members, defaults[service.id], low_items)
 
+        low_items = [item for service_id in self.card_order for item in self.card_alerts[service_id]]
         self._update_summary_and_alerts(len(self.card_order), accounts, low_items)
 
         if self.just_dropped_service and self.just_dropped_service in self.card_frames:
@@ -761,9 +813,14 @@ class Dashboard:
         theme = SERVICE_THEME.get(service.id, DEFAULT_THEME)
         card_bg = theme['card_bg']
         hairline = theme['hairline']
-        outer = tk.Frame(parent, bg=card_bg, highlightthickness=1, highlightbackground=theme['border'])
-        outer.pack(fill='x', pady=(0, self.sc(10)))
-        self.card_frames[service.id] = outer
+        outer = self.card_frames.get(service.id)
+        if outer is None:
+            outer = tk.Frame(parent, bg=card_bg, highlightthickness=1, highlightbackground=theme['border'])
+            outer.pack(fill='x', pady=(0, self.sc(10)))
+            self.card_frames[service.id] = outer
+        else:
+            for child in outer.winfo_children():
+                child.destroy()
 
         # Full-height 3px left accent strip
         tk.Frame(outer, bg=theme['accent'], width=3).pack(side='left', fill='y')
@@ -914,14 +971,25 @@ class Dashboard:
         btn_row = tk.Frame(actions_col, bg=card_bg)
         btn_row.pack(anchor='e')
 
-        can_switch = service.supported and (has_multiple or service.id in SHARED_CLI_SERVICES)
+        is_magnific = service.id == 'magnific'
+        can_switch = service.supported and not is_magnific and (has_multiple or service.id in SHARED_CLI_SERVICES)
+        loading = (service.supported and account.id not in self.completed_accounts
+                   and (self.refresh_accounts is None or account.id in self.refresh_accounts))
 
         # Read snapshot early so overflow menu can also display zero-credit footnotes cleanly
+        snapshot = None
+        magnific_connected = False
         try:
-            snapshot = self.tool.get_snapshot(account.id)
+            if not loading:
+                snapshot = self.tool.get_snapshot(account.id)
+            if is_magnific:
+                magnific_connected = self.tool.magnific_connected(account.id)
         except (QuotaError, OSError) as exc:
             snapshot = None
             self.errors[account.id] = str(exc)
+
+        if snapshot and (account.id in self.skipped_accounts or account.id in self.errors):
+            self.label(name_line, '上次額度', 7.5, COLORS['warn_ink'], bg=card_bg).pack(side='left', padx=(self.sc(5), 0))
 
         extra_credits_note = None
         if snapshot and service.id == 'codex':
@@ -935,7 +1003,10 @@ class Dashboard:
                            self._open_account_menu(b, s, a, sw, cur, note))
         more_btn.pack(side='right')
 
-        if service.supported:
+        if is_magnific and not magnific_connected:
+            self.button(btn_row, '連接', lambda a=account: self.connect(a, False, switch_current=True),
+                        variant='primary', enabled=not self.busy, padx=9, pady=3).pack(side='right', padx=(0, self.sc(5)))
+        elif service.supported:
             self.button(btn_row, '更新', lambda a=account: self.refresh_one(a),
                         variant='secondary', enabled=not self.busy, padx=9, pady=3).pack(side='right', padx=(0, self.sc(5)))
         elif service.mode == 'manual':
@@ -949,9 +1020,13 @@ class Dashboard:
         # 3. Middle Fluid Metrics / Credits Column
         mid = tk.Frame(row, bg=card_bg)
         mid.pack(side='left', fill='both', expand=True)
-        self._render_metrics(mid, service, account, snapshot, low_items, theme)
+        if loading:
+            self.label(mid, '', 9, COLORS['secondary'], textvariable=self.loading_text,
+                       width=15).pack(anchor='w', pady=self.sc(8))
+        else:
+            self._render_metrics(mid, service, account, snapshot, low_items, theme)
 
-        if account.id in self.errors:
+        if not loading and account.id in self.errors:
             err_box = tk.Frame(lane, bg=COLORS['danger_bg'], highlightthickness=1,
                                highlightbackground=COLORS['danger_border'],
                                padx=self.sc(10), pady=self.sc(4))
@@ -965,6 +1040,7 @@ class Dashboard:
         if not snapshot:
             text = ('尚無額度資料，請記錄額度' if service.mode == 'manual' else
                     '尚無額度資料，請先登入並更新' if service.mode in ASSISTED_LOGIN_MODES else
+                    '尚無額度資料，請連接 Magnific 帳號' if service.id == 'magnific' else
                     '尚無額度資料，請參考連接說明並更新')
             self.label(parent, text, 8.5, COLORS['muted'], bg=card_bg).pack(anchor='w', pady=self.sc(4))
             return
@@ -1125,7 +1201,10 @@ class Dashboard:
         if can_switch and is_current_cli:
             menu.add_command(label='重新切換登入',
                              command=lambda a=account: self.connect(a, False, switch_current=True))
-        if service.mode in ASSISTED_LOGIN_MODES:
+        if service.id == 'magnific':
+            menu.add_command(label='重新連接', command=lambda a=account: self.connect(a, False, switch_current=True))
+            menu.add_command(label='連接說明', command=lambda a=account: self.show_setup(a))
+        elif service.mode in ASSISTED_LOGIN_MODES:
             if service.id != 'agy':
                 menu.add_command(label='協助登入', command=lambda a=account: self.connect(a, False))
             menu.add_command(label='設為預設帳號', command=lambda a=account: self.connect(a, True))
@@ -1221,18 +1300,36 @@ class Dashboard:
 
         self.button(dialog, '儲存', save, variant='primary').pack(anchor='w')
 
-    def set_busy(self, busy, text):
+    def set_busy(self, busy, text, *, is_error=False):
         self.busy = busy
+        self.status_is_error = is_error
         self.status.set(text)
+        if hasattr(self, 'status_label') and self.status_label.winfo_exists():
+            self.status_label.configure(fg=COLORS['danger_ink'] if is_error else COLORS['muted'])
         state = 'disabled' if busy else 'normal'
         self.settings_button.configure(state=state)
         self.refresh_button.configure(state=state)
-        self.render()
+        if busy:
+            self.render()
+        else:
+            widgets = self.content.winfo_children()
+            while widgets:
+                widget = widgets.pop()
+                if isinstance(widget, tk.Button):
+                    widget.configure(state='normal', cursor='hand2')
+                else:
+                    widgets.extend(widget.winfo_children())
 
-    def run(self, text, work):
+    def run(self, text, work, *, refresh_accounts=()):
         if self.busy:
             return
-        self.set_busy(True, text)
+        self.run_ok_count = 0
+        self.run_error_count = 0
+        self.run_had_error = False
+        self.refresh_accounts = None if refresh_accounts is None else set(refresh_accounts)
+        self.completed_accounts.clear()
+        self.loading_text.set('抓取資料中...')
+        self.set_busy(True, text, is_error=False)
 
         def worker():
             try:
@@ -1279,20 +1376,6 @@ class Dashboard:
             identity = '無法確認'
         self.report_cli_login(service_id, identity)
 
-    def start_detection(self):
-        def work():
-            for service, account in self.detect_cli_accounts():
-                if service.mode == 'statusline':
-                    continue
-                try:
-                    if self.tool.get_snapshot(account.id) is None:
-                        self.tool.refresh_account(account.id)
-                        self.events.put(('account_ok', account.id))
-                except (QuotaError, OSError) as exc:
-                    self.events.put(('account_error', (account.id, str(exc))))
-
-        self.run('正在偵測 CLI 登入狀態', work)
-
     def refresh_one(self, account):
         def work():
             try:
@@ -1304,7 +1387,7 @@ class Dashboard:
                 if account.service_id == 'dreamina':
                     self.check_cli_login(account.service_id)
 
-        self.run('正在更新額度', work)
+        self.run('正在更新額度', work, refresh_accounts=(account.id,))
 
     def refresh_all(self):
         supported = {service.id for service in SERVICES if service.supported}
@@ -1320,20 +1403,23 @@ class Dashboard:
                 current_id = current.get(account.service_id)
                 if (counts[account.service_id] > 1 and account.service_id in SHARED_CLI_SERVICES
                         and account.id != current_id):
-                    self.events.put(('account_ok', account.id))
+                    self.events.put(('account_skipped', account.id))
                     continue
                 try:
+                    if account.service_id == 'magnific' and not self.tool.magnific_connected(account.id):
+                        self.events.put(('account_skipped', account.id))
+                        continue
                     self.tool.refresh_account(account.id)
                     self.events.put(('account_ok', account.id))
                 except AccountLoginRequired as exc:
                     if counts[account.service_id] > 1:
-                        self.events.put(('account_ok', account.id))
+                        self.events.put(('account_skipped', account.id))
                     else:
                         self.events.put(('account_error', (account.id, str(exc))))
                 except Exception as exc:
                     self.events.put(('account_error', (account.id, str(exc))))
 
-        self.run('正在更新所有帳號', work)
+        self.run('正在更新所有帳號', work, refresh_accounts=None)
 
     def connect(self, account, make_default, *, switch_current=False):
         if make_default and account.service_id == 'dreamina':
@@ -1367,13 +1453,16 @@ class Dashboard:
                     self.events.put(('account_ok', account.id))
             finally:
                 self.events.put(('device_close', None))
-                self.check_cli_login(account.service_id)
+                if account.service_id != 'magnific':
+                    self.check_cli_login(account.service_id)
 
         message = {'agy': '請在 AGY 終端機完成登入', 'claude': '請完成 Claude Code 登入'}.get(
             account.service_id, '正在等候登入授權')
         self.run(message, work)
 
     def _poll(self):
+        dirty_services = set()
+        fit_size = None
         try:
             while True:
                 kind, value = self.events.get_nowait()
@@ -1390,25 +1479,72 @@ class Dashboard:
                 elif kind == 'device_close':
                     self.close_device()
                 elif kind == 'active':
-                    self.active[value[0]] = value[1]
-                    self.render()
+                    service_id, identity = value
+                    self.active[service_id] = identity
+                    dirty_services.add(service_id)
                 elif kind == 'dreamina_logins':
                     self.active['dreamina'], self.dreamina_logins = value
-                    self.render()
-                elif kind == 'account_ok':
-                    self.errors.pop(value, None)
-                elif kind == 'account_error':
-                    self.errors[value[0]] = value[1] or '請稍後再試'
+                    dirty_services.add('dreamina')
+                elif kind in ('account_ok', 'account_skipped', 'account_error'):
+                    account_id = value[0] if kind == 'account_error' else value
+                    self.completed_accounts.add(account_id)
+                    if account_id in self.account_services:
+                        dirty_services.add(self.account_services[account_id])
+                    self.errors.pop(account_id, None)
+                    self.skipped_accounts.discard(account_id)
+                    if kind == 'account_ok':
+                        self.run_ok_count += 1
+                    elif kind == 'account_skipped':
+                        self.skipped_accounts.add(account_id)
+                    else:
+                        self.run_error_count += 1
+                        self.errors[account_id] = value[1] or '請稍後再試'
                 elif kind == 'error':
+                    self.run_had_error = True
                     self.close_device()
                     messagebox.showerror('操作未完成', value, parent=self.root)
                 elif kind == 'done':
+                    if self.refresh_accounts is None:
+                        supported = {service.id for service in SERVICES if service.supported}
+                        self.refresh_accounts = {account_id for account_id, service_id in self.account_services.items()
+                                                 if service_id in supported}
+                    for account_id in self.refresh_accounts - self.completed_accounts:
+                        self.skipped_accounts.add(account_id)
+                        if account_id in self.account_services:
+                            dirty_services.add(self.account_services[account_id])
+                    self.refresh_accounts.clear()
+                    cancelled = self.login_cancel is not None and self.login_cancel.is_set()
                     self.close_device()
                     self.login_cancel = None
                     now_str = datetime.now().strftime('%H:%M')
-                    self.set_busy(False, f'已更新 {now_str}')
+                    if cancelled:
+                        self.set_busy(False, '已取消', is_error=False)
+                    elif self.run_had_error:
+                        self.set_busy(False, f'操作未完成 {now_str}', is_error=True)
+                    elif self.run_error_count > 0 and self.run_ok_count == 0:
+                        self.set_busy(False, f'更新失敗 {now_str}', is_error=True)
+                    elif self.run_error_count > 0:
+                        self.set_busy(False, f'部分更新失敗（{self.run_error_count} 項）', is_error=True)
+                    elif self.errors:
+                        self.set_busy(False, f'尚有 {len(self.errors)} 項失敗', is_error=True)
+                    elif self.run_ok_count > 0:
+                        self.set_busy(False, f'已更新 {now_str}', is_error=False)
+                    else:
+                        self.set_busy(False, f'已完成 {now_str}', is_error=False)
+                    fit_size = self.startup_fit_size
+                    self.startup_fit_size = None
         except queue.Empty:
             pass
+        if dirty_services:
+            self.render(dirty_services)
+        if (fit_size == (self.root.winfo_width(), self.root.winfo_height())
+                and self.root.state() == 'normal'):
+            self._fit_window()
+        if self.busy and (self.refresh_accounts is None or self.refresh_accounts):
+            dots = 1 + int(time.monotonic() * 3) % 3
+            text = '抓取資料中' + '.' * dots
+            if text != self.loading_text.get():
+                self.loading_text.set(text)
         self.root.after(100, self._poll)
 
     def close_device(self):

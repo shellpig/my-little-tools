@@ -13,6 +13,7 @@ from uuid import uuid4
 import msvcrt
 
 import agy_provider
+import magnific_provider
 from codex_client import CodexClient, QuotaError
 from claude_provider import active_identity as claude_active, current_usage as claude_usage
 from claude_provider import sign_in_current as claude_sign_in
@@ -46,6 +47,7 @@ SERVICES = (
     Service("higgsfield", "Higgsfield", (("Higgsfield", "https://higgsfield.ai/"),
                                         ("帳戶", "https://higgsfield.ai/me/settings"),
                                         ("CLI 安裝", "https://github.com/higgsfield-ai/cli#install")), "active"),
+    Service("magnific", "Magnific", (("Magnific", "https://www.magnific.com/zh/app"),), "magnific"),
 )
 SERVICES_BY_ID = {service.id: service for service in SERVICES}
 CLI_IDENTITY_READERS = {
@@ -238,6 +240,8 @@ class QuotaTool:
             raise QuotaError("請填寫帳號名稱並選擇服務。")
         if service_id == "codex" and not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", identity):
             raise QuotaError("請輸入此 ChatGPT 帳號的電子郵件，以便登入後核對。")
+        if service_id == "magnific" and not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", identity):
+            raise QuotaError("請輸入 Magnific 登入信箱，以便核對點數所屬帳號。")
         with file_lock(self.directory / "codex.lock", wait=False), self._state(write=True) as state:
             records = state["accounts"]
             for record in records:
@@ -264,6 +268,8 @@ class QuotaTool:
             state.get("dreamina_credit_labels", {}).pop(account_id, None)
         if service_id == "higgsfield":
             state.get("higgsfield_workspaces", {}).pop(account_id, None)
+        if service_id == "magnific":
+            state.get("magnific_sessions", {}).pop(account_id, None)
         if state["defaults"].get(service_id) == account_id:
             state["defaults"].pop(service_id)
 
@@ -372,6 +378,9 @@ class QuotaTool:
     def refresh_account(self, account_id):
         account = self._account(account_id)
         mode = SERVICES_BY_ID[account.service_id].mode
+        if mode == "magnific":
+            with file_lock(self.directory / "codex.lock", wait=False):
+                return self._update_magnific(account)
         if mode == "statusline":
             with file_lock(self.directory / "codex.lock", wait=False):
                 limits = claude_usage(self.directory, account.identity)
@@ -402,6 +411,24 @@ class QuotaTool:
         with file_lock(self.directory / "codex.lock", wait=False):
             limits = self._read_codex(account, profile)
             return self._save_snapshot(account, limits)
+
+    def magnific_connected(self, account_id):
+        with self._state() as state:
+            return bool(state.get("magnific_sessions", {}).get(account_id))
+
+    def _update_magnific(self, account, *, on_auth=None, cancel_event=None):
+        with self._state() as state:
+            self._check_record(state, account)
+            session = state.get("magnific_sessions", {}).get(account.id)
+
+        def save_session(encrypted):
+            with self._state(write=True) as state:
+                self._check_record(state, account)
+                state.setdefault("magnific_sessions", {})[account.id] = encrypted
+
+        limits = magnific_provider.read_usage(account.id, account.identity, session, save_session,
+                                              on_auth=on_auth, cancel_event=cancel_event)
+        return self._save_snapshot(account, limits, "mcp")
 
     def _read_codex(self, account, profile):
         expected = account.identity.casefold()
@@ -487,6 +514,12 @@ class QuotaTool:
             state["defaults"][account.service_id] = account_id
 
     def setup_info(self, service_id, account_id=None):
+        if service_id == "magnific":
+            return (
+                "填入 Magnific 登入信箱後，按帳號列的「連接」完成瀏覽器授權。"
+                "看板會核對登入帳號，並查詢剩餘點數。第一次使用若缺少連接元件，請在專案根目錄執行下方指令。",
+                r".\.venv\Scripts\python.exe -m pip install -r .\subscription-quota\requirements-magnific.txt",
+            )
         if service_id == "higgsfield":
             executable = self.directory / "tools" / "higgsfield.exe"
             command = f'& "{executable}" auth login' if executable.is_file() else "higgsfield auth login"
@@ -541,7 +574,9 @@ class QuotaTool:
             with self._state() as state:
                 self._check_record(state, account)
                 workspace_id = state.get("higgsfield_workspaces", {}).get(account.id)
-            if account.service_id == "higgsfield":
+            if account.service_id == "magnific":
+                self._update_magnific(account, on_auth=on_device_code, cancel_event=cancel_event)
+            elif account.service_id == "higgsfield":
                 limits, workspace_id = higgsfield_sign_in(
                     self.directory, account.identity, workspace_id, on_device_code, on_workspace, cancel_event,
                 )
